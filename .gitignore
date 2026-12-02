@@ -15,6 +15,9 @@ htmlcov/
 lyrica_settings.json
 lyrica_settings.json.tmp
 
+# 在线歌词缓存（运行时自动生成，可随时删除重建）
+lyrics_cache/
+
 # macOS
 .DS_Store
 

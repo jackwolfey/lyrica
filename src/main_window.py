@@ -16,12 +16,20 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QComboBox, QDialog, QFileDialog, QFrame,
     QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMainWindow,
-    QMenu, QMessageBox, QProgressBar, QPushButton, QSlider, QSplitter, QStyle,
-    QSystemTrayIcon,
+    QMenu, QMessageBox, QProgressBar, QPushButton, QSlider, QSplitter,
+    QStackedWidget, QStyle, QSystemTrayIcon,
     QVBoxLayout, QWidget, QGridLayout, QStyledItemDelegate
 )
 
 from .player import PlayMode, MusicPlayer, SUPPORTED_EXTENSIONS
+from .lyrics_source import (
+    LyricsOutcome, LyricsRepository, STATUS_ERROR, STATUS_INSTRUMENTAL,
+    STATUS_NOT_FOUND,
+)
+from .lyrics_widget import (
+    LyricsView, STATE_DISABLED, STATE_INSTRUMENTAL, STATE_LOADING,
+    STATE_NOT_FOUND,
+)
 
 
 # v1.1: 自定义 delegate —— 给"正在播放"的 item 画一个空心圆角矩形
@@ -184,8 +192,9 @@ class _MarqueeLabel(QLabel):
 
 
 APP_NAME = "Lyrica"
-APP_VERSION = "1.1.3"
+APP_VERSION = "1.2.0"
 SETTINGS_FILENAME = "lyrica_settings.json"
+LYRICS_CACHE_DIRNAME = "lyrics_cache"
 
 
 def settings_path() -> str:
@@ -194,6 +203,16 @@ def settings_path() -> str:
     else:
         project_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     return os.path.join(project_dir, SETTINGS_FILENAME)
+
+
+def lyrics_cache_dir() -> str:
+    """在线歌词缓存目录，与 settings 同级。
+
+    单独放一个目录而不是塞进 settings：settings 每次退出都全量重写，
+    把歌词正文放进去会让它从 479 KB 涨到几 MB。延迟求值（每次调用重算），
+    测试里 patch 掉 settings_path 即可自动重定向。
+    """
+    return os.path.join(os.path.dirname(settings_path()), LYRICS_CACHE_DIRNAME)
 
 
 def format_time(seconds: float) -> str:
@@ -342,6 +361,39 @@ class ScanWorker(QThread):
             self.failed.emit(str(e))
 
 
+# ============ 在线歌词抓取线程（v1.2.0 新增） ============
+
+class LyricsFetchWorker(QThread):
+    """后台从 LRCLIB 抓歌词。
+
+    网络请求是阻塞的，绝不能放主线程。切歌后旧请求的结果会被调用方用
+    token 丢弃 —— 这里只负责跑完并回报，不做任何 UI 判断。
+    """
+
+    fetched = Signal(object)  # LyricsOutcome
+
+    def __init__(self, repo: LyricsRepository, path: str, title: str,
+                 artist: str, album: str, duration: float, parent=None):
+        super().__init__(parent)
+        self._repo = repo
+        self._path = path
+        self._title = title
+        self._artist = artist
+        self._album = album
+        self._duration = duration
+
+    def run(self):
+        try:
+            outcome = self._repo.fetch_online(
+                self._path, self._title, self._artist, self._album, self._duration
+            )
+        except Exception as exc:  # 网络层任何异常都不该冒泡到线程外
+            outcome = LyricsOutcome(path=self._path, status=STATUS_ERROR,
+                                    matched={"error": str(exc)})
+        if not self.isInterruptionRequested():
+            self.fetched.emit(outcome)
+
+
 # ============ 关于对话框 ============
 class AboutDialog(QDialog):
     def __init__(self, parent=None):
@@ -406,6 +458,17 @@ class MainWindow(QMainWindow):
         # 配置项
         self._minimize_to_tray: bool = False  # 最小化到托盘开关
         self._force_quit: bool = False  # v1.0.3: 强制退出标志（绕过托盘拦截）
+
+        # ===== v1.2.0 歌词 =====
+        # 联网抓取默认关闭：应用定位是"轻量本地播放器"，未经用户同意不该发外部请求
+        self._lyrics_online_enabled: bool = False
+        self._lyrics_panel_visible: bool = False
+        self._lyrics_offsets: Dict[str, int] = {}   # {曲目路径: 手动偏移毫秒}
+        self._lyrics_path: Optional[str] = None     # 当前歌词对应的曲目
+        self._lyrics_token: int = 0                 # 切歌计数，用于丢弃晚到的网络结果
+        self._lyrics_pending_online: bool = False    # 本地未命中，等 duration 就绪后联网
+        self._lyrics_dirty: bool = False             # 切歌后尚未加载（面板隐藏时延迟到打开再读）
+        self._lyrics_repo = LyricsRepository(lyrics_cache_dir)
 
         # v1.1.2: 曲目列表改为 delegate 绘制 —— 全列表共享一个 marquee 时钟
         self._marquee_offset: int = 0
@@ -623,8 +686,41 @@ class MainWindow(QMainWindow):
         right_layout = QVBoxLayout(right_container)
         right_layout.setContentsMargins(4, 4, 4, 4)
         right_layout.setSpacing(2)
-        right_layout.addWidget(self.lbl_tracks_header)
-        right_layout.addWidget(self.tracks_list)
+
+        # v1.2.0: 右上角「歌词 / 曲目」切换。用 QStackedWidget 而不是 QTabWidget ——
+        # QTabBar 的标签居中在 QSS 里做不干净（closable tab 会被 Qt 预留 24px），
+        # 而且这里只需要一个两态切换。
+        self.btn_lyrics = QPushButton("歌词")
+        self.btn_lyrics.setObjectName("lyricsToggle")
+        self.btn_lyrics.setFixedHeight(18)
+        self.btn_lyrics.setCursor(Qt.PointingHandCursor)
+        self.btn_lyrics.setToolTip("显示歌词")
+        self.btn_lyrics.setStyleSheet(
+            "QPushButton#lyricsToggle {"
+            " background: transparent; border: none; color: #a6adc8;"
+            " padding: 0 4px; font-size: 11px; }"
+            "QPushButton#lyricsToggle:hover { color: #89b4fa; }"
+        )
+
+        header_row = QHBoxLayout()
+        header_row.setContentsMargins(0, 0, 0, 0)
+        header_row.setSpacing(2)
+        header_row.addWidget(self.lbl_tracks_header)
+        header_row.addStretch(1)
+        header_row.addWidget(self.btn_lyrics)
+
+        self.lyrics_view = LyricsView()
+        self.lyrics_view.seek_requested.connect(self._on_lyrics_seek)
+        # 歌词面板也弹同一份菜单：否则切到歌词后想关面板/开联网只能先点回曲目
+        self.lyrics_view.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.lyrics_view.customContextMenuRequested.connect(self._show_tracks_menu)
+
+        self.tracks_stack = QStackedWidget()
+        self.tracks_stack.addWidget(self.tracks_list)
+        self.tracks_stack.addWidget(self.lyrics_view)
+
+        right_layout.addLayout(header_row)
+        right_layout.addWidget(self.tracks_stack)
 
         splitter.addWidget(left_container)
         splitter.addWidget(right_container)
@@ -642,6 +738,7 @@ class MainWindow(QMainWindow):
         self.btn_play.clicked.connect(self.player.toggle_play_pause)
         self.btn_prev.clicked.connect(self.player.prev_track)
         self.btn_next.clicked.connect(self.player.next_track)
+        self.btn_lyrics.clicked.connect(self._toggle_lyrics_panel)
         self.cmb_mode.currentIndexChanged.connect(self._on_mode_changed)
         self.slider_progress.sliderPressed.connect(self._on_seek_start)
         self.slider_progress.sliderReleased.connect(self._on_seek_end)
@@ -913,13 +1010,56 @@ class MainWindow(QMainWindow):
         act_play.setEnabled(self.tracks_list.currentRow() >= 0)
         menu.addAction(act_play)
 
+        # v1.2.0 歌词：面板开关 / 联网开关（默认关）/ 重新获取 / 时间轴偏移
+        menu.addSeparator()
+        lyrics_menu = menu.addMenu("🎤 歌词")
+
+        act_show_lyrics = QAction("显示歌词面板", self, checkable=True)
+        act_show_lyrics.setChecked(self._lyrics_panel_visible)
+        lyrics_menu.addAction(act_show_lyrics)
+
+        act_online = QAction("允许联网获取歌词", self, checkable=True)
+        act_online.setChecked(self._lyrics_online_enabled)
+        act_online.setToolTip("开启后会向 lrclib.net 查询歌词，仅发送曲名/艺术家/专辑/时长")
+        lyrics_menu.addAction(act_online)
+
+        has_timeline = (
+            self.lyrics_view.document is not None
+            and self.lyrics_view.document.has_timeline
+        )
+        act_refetch = QAction("🔄 重新获取歌词", self)
+        act_refetch.setEnabled(self._lyrics_online_enabled and bool(self._lyrics_path))
+        lyrics_menu.addAction(act_refetch)
+        lyrics_menu.addSeparator()
+
+        offset_hint = f"（当前 {self._current_offset_ms():+d} ms）" if has_timeline else ""
+        act_earlier = QAction(f"⏪ 歌词提前 0.5s{offset_hint}", self)
+        act_later = QAction("⏩ 歌词延后 0.5s", self)
+        act_reset_offset = QAction("↕ 重置偏移", self)
+        for action in (act_earlier, act_later, act_reset_offset):
+            action.setEnabled(has_timeline)
+        lyrics_menu.addAction(act_earlier)
+        lyrics_menu.addAction(act_later)
+        lyrics_menu.addAction(act_reset_offset)
+
+        act_show_lyrics.toggled.connect(self._set_lyrics_visible)
+        act_online.toggled.connect(self._set_lyrics_online_enabled)
+        act_refetch.triggered.connect(self._reload_lyrics_online)
+        act_earlier.triggered.connect(lambda: self._adjust_lyrics_offset(-500))
+        act_later.triggered.connect(lambda: self._adjust_lyrics_offset(500))
+        act_reset_offset.triggered.connect(self._reset_lyrics_offset)
+
         act_sort_name.triggered.connect(lambda: self.player.sort_group_tracks(gi, "filename"))
         act_sort_title.triggered.connect(lambda: self.player.sort_group_tracks(gi, "title"))
         act_sort_artist.triggered.connect(lambda: self.player.sort_group_tracks(gi, "artist"))
         act_sort_album.triggered.connect(lambda: self.player.sort_group_tracks(gi, "album"))
         act_play.triggered.connect(self._play_selected_track)
 
-        menu.exec(self.tracks_list.mapToGlobal(pos))
+        # 菜单可能从曲目列表或歌词面板弹出，用 sender 决定锚点与坐标系
+        anchor = self.sender()
+        if not isinstance(anchor, QWidget):
+            anchor = self.tracks_list
+        menu.exec(anchor.mapToGlobal(pos))
 
     def _play_selected_track(self):
         row = self.tracks_list.currentRow()
@@ -1092,10 +1232,217 @@ class MainWindow(QMainWindow):
         if row >= 0 and gi >= 0:
             self.player.play_track_in_group(gi, row)
 
+    # ==================== 歌词（v1.2.0） ====================
+
+    def _prepare_lyrics(self, path: Optional[str]):
+        """切歌时记录目标曲目，但只有歌词面板可见才真正读盘。
+
+        面板收起时连切 10 首也没必要读 10 次 .lrc —— 打开面板时再加载
+        最后一首（`_lyrics_dirty` 标记）。
+
+        注意 `play_track_at` 会连发两次 track_changed（自己一次、`play()`
+        里再一次），这里对"同一首歌且已加载"短路，避免重复读盘与无谓地
+        推进 token（推进了会让正在飞的请求结果被误判为过期）。
+        """
+        if path == self._lyrics_path and not self._lyrics_dirty:
+            return
+
+        self._lyrics_token += 1
+        self._lyrics_path = path
+        self._lyrics_pending_online = False
+        self._lyrics_dirty = True
+
+        if not path:
+            self.lyrics_view.clear()
+            return
+        if not self._lyrics_panel_visible:
+            return
+        self._load_lyrics_now()
+
+    def _load_lyrics_now(self):
+        """加载当前曲目的歌词：同名 .lrc → 内嵌标签 → 在线（若已开启）。
+
+        本地读取只有一次 stat + 几 KB，内嵌标签走 tinytag 读文件头，最坏
+        几十毫秒；相比之下 load_file 的 IO 更大，所以不为它单独开线程。
+
+        在线抓取**不在这里**发起：此刻 `get_duration()` 还是上一首的值
+        （play() 里 track_changed 先于 load_file 发出），而 LRCLIB 的
+        /api/get 要求时长误差 ≤2 秒。请求由 duration_changed 触发。
+        """
+        self._lyrics_dirty = False
+        path = self._lyrics_path
+        if not path:
+            self.lyrics_view.clear()
+            return
+
+        self.lyrics_view.set_offset_ms(self._lyrics_offsets.get(path, 0))
+
+        doc = self._lyrics_repo.load_local(path)
+        if doc is not None:
+            self.lyrics_view.set_document(doc)
+            return
+
+        cached = self._lyrics_repo.load_from_cache(path)
+        if cached is not None:
+            if cached.ok:
+                self.lyrics_view.set_document(cached.document)
+                return
+            if cached.status == STATUS_INSTRUMENTAL:
+                self.lyrics_view.set_state(STATE_INSTRUMENTAL, "纯音乐", "无可显示的歌词")
+                return
+            if cached.status == STATUS_NOT_FOUND:
+                hint = "右键「重新获取歌词」可再试一次" if self._lyrics_online_enabled else ""
+                self.lyrics_view.set_state(STATE_NOT_FOUND, "未找到歌词", hint)
+                return
+
+        if self._lyrics_online_enabled:
+            self.lyrics_view.set_state(STATE_LOADING, "正在获取歌词…", "")
+            self._lyrics_pending_online = True
+        else:
+            self.lyrics_view.set_state(
+                STATE_DISABLED, "暂无歌词",
+                "没有同名 .lrc 文件，也没有内嵌歌词\n右键菜单「允许联网获取歌词」可开启在线匹配",
+            )
+
+    def _maybe_fetch_lyrics_online(self):
+        """本地未命中且开关打开时，在后台线程里抓一次歌词。"""
+        if not self._lyrics_pending_online or not self._lyrics_path:
+            return
+        if not self._lyrics_online_enabled or not self._lyrics_panel_visible:
+            self._lyrics_pending_online = False
+            return
+
+        # 面板打开时 duration_changed 可能早就过去了，所以上面不直接 return，
+        # 但时长还没就绪（0）时不能发请求 —— 保持 pending 等 duration_changed
+        duration = self.player.get_duration()
+        if duration <= 0:
+            return
+
+        path = self._lyrics_path
+        meta = self.player.get_track_metadata(path)
+        title = meta.get("title") or os.path.splitext(os.path.basename(path))[0]
+        artist = meta.get("artist") or ""
+        album = meta.get("album") or ""
+
+        self._lyrics_pending_online = False
+        token = self._lyrics_token
+
+        worker = LyricsFetchWorker(
+            self._lyrics_repo, path, title, artist, album, duration, self
+        )
+        worker.fetched.connect(lambda outcome, t=token: self._on_lyrics_fetched(outcome, t))
+        # 必须等线程真正结束再删：取消/切歌时线程可能还在 urllib 里阻塞
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _on_lyrics_fetched(self, outcome: LyricsOutcome, token: int):
+        # 切歌后上一首的请求才回来是常态，必须丢弃，否则会把 A 歌的歌词
+        # 显示在 B 歌上
+        if token != self._lyrics_token:
+            return
+        if outcome.path and self._lyrics_path and outcome.path != self._lyrics_path:
+            return
+
+        if outcome.ok:
+            self.lyrics_view.set_document(outcome.document)
+        elif outcome.status == STATUS_INSTRUMENTAL:
+            self.lyrics_view.set_state(STATE_INSTRUMENTAL, "纯音乐", "无可显示的歌词")
+        elif outcome.status == STATUS_ERROR:
+            self.lyrics_view.set_state(STATE_NOT_FOUND, "歌词获取失败", "网络异常，可右键重试")
+        else:
+            self.lyrics_view.set_state(
+                STATE_NOT_FOUND, "未找到歌词", "右键「重新获取歌词」可再试一次"
+            )
+
+    @Slot(float)
+    def _on_lyrics_seek(self, moment: float):
+        duration = self.player.get_duration()
+        if duration <= 0:
+            return
+        self.player.seek(max(0.0, min(moment, duration)))
+
+    @Slot()
+    def _toggle_lyrics_panel(self):
+        self._set_lyrics_visible(self.tracks_stack.currentWidget() is not self.lyrics_view)
+
+    def _set_lyrics_visible(self, visible: bool):
+        self._lyrics_panel_visible = bool(visible)
+        target = self.lyrics_view if self._lyrics_panel_visible else self.tracks_list
+        if self.tracks_stack.currentWidget() is not target:
+            self.tracks_stack.setCurrentWidget(target)
+        self.btn_lyrics.setText("曲目" if self._lyrics_panel_visible else "歌词")
+        self.btn_lyrics.setToolTip("切回曲目列表" if self._lyrics_panel_visible else "显示歌词")
+        # 曲目列表被藏起来时 marquee 必须停，否则在不可见的 viewport 上空转
+        self._update_marquee()
+        if self._lyrics_panel_visible:
+            if self._lyrics_dirty:
+                self._load_lyrics_now()
+            self._maybe_fetch_lyrics_online()
+            self.lyrics_view.set_position(self.player.get_current_position())
+
+    def _set_lyrics_online_enabled(self, enabled: bool):
+        enabled = bool(enabled)
+        if enabled == self._lyrics_online_enabled:
+            return
+        self._lyrics_online_enabled = enabled
+
+        if not self._lyrics_path:
+            return
+        if not enabled:
+            self._lyrics_pending_online = False
+            if self.lyrics_view.state in (STATE_DISABLED, STATE_LOADING):
+                self.lyrics_view.set_state(STATE_DISABLED, "暂无歌词", "联网获取已关闭")
+            return
+        # 刚打开开关：当前曲目如果还没有歌词，立刻试一次
+        if self._lyrics_panel_visible and self.lyrics_view.document is None:
+            self._lyrics_pending_online = True
+            self.lyrics_view.set_state(STATE_LOADING, "正在获取歌词…", "")
+            self._maybe_fetch_lyrics_online()
+
+    @Slot()
+    def _reload_lyrics_online(self):
+        """清掉该曲目的缓存后重新请求（把 not_found 也一并作废）。"""
+        path = self._lyrics_path
+        if not path or not self._lyrics_online_enabled:
+            return
+        self._lyrics_repo.invalidate(path)
+        self._lyrics_pending_online = True
+        self.lyrics_view.set_state(STATE_LOADING, "正在获取歌词…", "")
+        self._maybe_fetch_lyrics_online()
+
+    def _current_offset_ms(self) -> int:
+        if not self._lyrics_path:
+            return 0
+        return int(self._lyrics_offsets.get(self._lyrics_path, 0))
+
+    def _adjust_lyrics_offset(self, delta_ms: int):
+        path = self._lyrics_path
+        if not path:
+            return
+        value = int(self._lyrics_offsets.get(path, 0)) + int(delta_ms)
+        value = max(-10000, min(10000, value))
+        if value:
+            self._lyrics_offsets[path] = value
+        else:
+            self._lyrics_offsets.pop(path, None)
+        self.lyrics_view.set_offset_ms(value)
+        self.lyrics_view.resync(self.player.get_current_position())
+
+    def _reset_lyrics_offset(self):
+        path = self._lyrics_path
+        if not path:
+            return
+        self._lyrics_offsets.pop(path, None)
+        self.lyrics_view.set_offset_ms(0)
+        self.lyrics_view.resync(self.player.get_current_position())
+
     # ==================== 槽函数：播放器信号 ====================
 
     @Slot(float)
     def _on_position_changed(self, pos: float):
+        # 歌词面板自己判断「行号有没有变」，没变就直接返回 —— 300ms 一次的
+        # 位置信号不应该无条件触发重绘。
+        self.lyrics_view.set_position(pos)
         if self._seeking:
             self.lbl_current.setText(format_time(pos))
             return
@@ -1109,6 +1456,10 @@ class MainWindow(QMainWindow):
     @Slot(float)
     def _on_duration_changed(self, duration: float):
         self.lbl_total.setText(format_time(duration))
+        # 此刻 duration 才可靠：play() 里 track_changed 先于 load_file() 发出，
+        # 所以在 _on_track_changed 里读到的还是上一首的时长。LRCLIB 的 /api/get
+        # 要求时长误差 ≤2 秒，必须等这个信号才能发起在线匹配。
+        self._maybe_fetch_lyrics_online()
 
     @Slot(bool)
     def _on_state_changed(self, playing: bool):
@@ -1146,11 +1497,14 @@ class MainWindow(QMainWindow):
                 self.tracks_list.blockSignals(True)
                 self.tracks_list.setCurrentRow(ti)
                 self.tracks_list.blockSignals(False)
+
+            self._prepare_lyrics(path)
         else:
             self.lbl_title.setText("未加载曲目")
             self.lbl_title.setToolTip("")
             self.lbl_meta_title.setText("")
             self.lbl_meta_detail.setText("")
+            self._prepare_lyrics(None)
 
     @Slot()
     def _refresh_groups_list(self):
@@ -1302,6 +1656,11 @@ class MainWindow(QMainWindow):
             "window_size": {"w": self.width(), "h": self.height()},
             # v1.0 新增
             "minimize_to_tray": self._minimize_to_tray,
+            # v1.2.0 歌词：只存开关、面板状态与手动偏移；
+            # 歌词正文一律进 lyrics_cache/，绝不进这个文件（它每次退出都全量重写）
+            "lyrics_online_enabled": self._lyrics_online_enabled,
+            "lyrics_panel_visible": self._lyrics_panel_visible,
+            "lyrics_offsets": self._lyrics_offsets,
             # v1.0.2: metadata 缓存持久化，重启后排序零 IO
             "meta_cache": self.player._meta_cache,
         }
@@ -1344,6 +1703,17 @@ class MainWindow(QMainWindow):
 
         # v1.0：最小化到托盘开关
         self._minimize_to_tray = bool(data.get("minimize_to_tray", True))
+
+        # v1.2.0 歌词：联网抓取默认关闭，配置里没有这个键时也保持关闭
+        self._lyrics_online_enabled = bool(data.get("lyrics_online_enabled", False))
+        saved_offsets = data.get("lyrics_offsets")
+        if isinstance(saved_offsets, dict):
+            self._lyrics_offsets = {
+                str(key): int(value)
+                for key, value in saved_offsets.items()
+                if isinstance(value, (int, float)) and not isinstance(value, bool)
+            }
+        self._set_lyrics_visible(bool(data.get("lyrics_panel_visible", False)))
 
         # 播放组
         restored = False

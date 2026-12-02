@@ -2,7 +2,7 @@
 
 > 轻量级本地音乐播放器 · Python + PySide6 + just_playback
 > 
-> 版本历史：v0.1 → v0.2 → v0.3 → v1.0 → v1.0.1 → v1.0.2 → v1.0.3 → v1.0.4 → v1.0.5 → v1.1.0 → v1.1.1 → v1.1.2 → **v1.1.3**
+> 版本历史：v0.1 → v0.2 → v0.3 → v1.0 → v1.0.1 → v1.0.2 → v1.0.3 → v1.0.4 → v1.0.5 → v1.1.0 → v1.1.1 → v1.1.2 → v1.1.3 → **v1.2.0**
 
 ---
 
@@ -23,11 +23,18 @@ lyrica/
 │   ├── test_metadata.py       元数据读取与缓存
 │   ├── test_scan_worker.py    ScanWorker 增量并行扫描
 │   ├── test_main_window.py    主窗口、托盘、右键菜单、持久化
-│   └── test_main.py           程序入口与 QSS
+│   ├── test_main.py           程序入口与 QSS
+│   ├── test_lyrics.py              LRC 解析、编码探测、本地来源（纯逻辑）
+│   ├── test_lyrics_source.py       LRCLIB 匹配打分、缓存、错误处理
+│   ├── test_lyrics_view.py         歌词面板：定位、补间、点击 seek、滚轮浏览、渲染
+│   └── test_lyrics_ui.py           歌词在主窗口里的接线与持久化
 └── src/
     ├── __init__.py
     ├── player.py          播放核心（MusicPlayer + PlaylistGroup + metadata 缓存）
-    └── main_window.py     UI 全量（双面板 + 托盘 + ScanWorker + 持久化）
+    ├── main_window.py     UI 全量（双面板 + 托盘 + ScanWorker + 歌词接线 + 持久化）
+    ├── lyrics.py          歌词纯逻辑：LRC 解析 / 编码探测 / 本地来源（A、B）
+    ├── lyrics_source.py   LRCLIB 在线来源（C）+ 磁盘缓存
+    └── lyrics_widget.py   歌词面板（单个自绘 QWidget）
 ```
 
 ---
@@ -41,26 +48,33 @@ lyrica/
                              │ 实例化
                     ┌────────▼─────────┐
                     │   MainWindow     │  UI 控制层（src/main_window.py）
-                    └────────┬─────────┘
-                             │ 持有
-                    ┌────────▼─────────┐
-                    │   MusicPlayer    │  播放引擎（src/player.py）
-                    └────┬──────┬──────┘
-                         │      │
-             ┌───────────▼──┐  ┌▼────────────┐
-             │ just_playback │  │   tinytag    │
-             │ (miniaudio)  │  │  (元数据读)    │
-             └──────────────┘  └───────────────┘
+                    └───┬────────┬─────┘
+                        │        │
+          ┌─────────────▼──┐  ┌──▼──────────────┐
+          │   MusicPlayer  │  │  LyricsRepository │ 歌词来源（src/lyrics_source.py）
+          └────┬──────┬────┘  └──┬─────────────┬──┘
+               │      │          │             │
+       ┌───────▼──┐ ┌─▼────────┐ │      ┌──────▼────────┐
+       │just_playback│ │ tinytag │ │      │ urllib.request │
+       │(miniaudio)│ │(元数据/歌词)│ │      │  (LRCLIB API)  │
+       └──────────┘ └──────────┘ │      └────────────────┘
+                                  │
+                          ┌───────▼────────┐
+                          │  src/lyrics.py │ 解析 + 编码 + 本地来源
+                          └────────────────┘
 
 后台线程：
-  ScanWorker(QThread)  ──►  Scan 文件夹 + ThreadPoolExecutor 预读 metadata
+  ScanWorker(QThread)     ──►  Scan 文件夹 + ThreadPoolExecutor 预读 metadata
+  LyricsFetchWorker(QThread) ──► LRCLIB 在线抓取（仅在用户开启联网后）
 ```
 
 | 依赖 | 版本 | 用途 |
 |------|------|------|
 | PySide6 | ≥ 6.5.0 | Qt6 Python 绑定（UI + 信号槽） |
 | just_playback | == 1.0.0 | 音频播放后端（基于 miniaudio C 库，cffi 绑定；`SUPPORTED_AUDIO_FORMATS` 从此版本起公开） |
-| tinytag | ≥ 1.8.0 | 读取音频文件元数据（标题/艺术家/专辑/时长） |
+| tinytag | ≥ 1.8.0 | 读取音频文件元数据（标题/艺术家/专辑/时长）与**内嵌歌词**（`tag.other.lyrics`） |
+
+> 歌词功能**没有引入任何新依赖**：网络走标准库 `urllib.request`，解析是纯 Python。`Lyrica.spec` 无需改动 hiddenimports。
 
 ---
 
@@ -137,6 +151,65 @@ Step 4: finished_ok 携带 meta_cache（其 key 即全部音频路径）→
         player.add_groups_from_scan() 直接按 dirname 建组，不再二次遍历磁盘
 ```
 
+### 歌词子系统（v1.2.0）
+
+四层职责严格隔离，前三层都不依赖 Qt（可直接单测）：
+
+| 模块 | 职责 | 依赖 Qt |
+|------|------|---------|
+| `src/lyrics.py` | LRC 解析、编码探测、同名 `.lrc`、内嵌标签 | 否 |
+| `src/lyrics_source.py` | LRCLIB 请求、匹配打分、磁盘缓存 | 否（标准库 urllib） |
+| `src/lyrics_widget.py` | 滚动显示、当前行高亮、点击 seek、滚轮浏览 | 是 |
+| `MainWindow` | 级联编排、切歌 token、面板开关、持久化 | 是 |
+
+**来源级联（严格顺序，命中即停）**
+
+1. 同名 `.lrc` —— `find_sidecar_lrc()` 先试 `base+".lrc"` / `.lrc.txt`，未命中再扫一次目录做大小写不敏感比对（Windows 的 `isfile` 本身不区分大小写，跨平台才需要这一步）
+2. 内嵌标签 —— `tag.other.lyrics`（tinytag 2.x 把 ID3 `USLT`/`SYLT`、MP4 `©lyr`、WMA `WM/Lyrics` 统一到这个键；`tag.extra` **已废弃**，用它只会拿到空 dict）
+3. 落盘缓存 `lyrics_cache/<sha1>.json`（连 `not_found` 一起缓存，避免切来切去反复打接口）
+4. LRCLIB —— **仅当用户在右键菜单显式开启**（默认关闭）
+
+> sidecar 优先于内嵌标签：文件是用户可见、可编辑、可纠正的；改标签麻烦得多。
+
+**逐字歌词的处理（本项目最隐蔽的一个坑）**
+
+tinytag 会把 ID3 `SYLT` 转成这种 LRC：
+
+```
+[00:00.42]君[00:01.16]ら[00:01.26]し[00:01.53]い[00:02.03]ペ[00:02.61]
+```
+
+行内每个标签都是**逐字时间**，行尾还有一个「本行结束时间」。正确做法是**只取行首连续的时间标签**，其余在正文里剥掉：
+
+- 逐字行 → 1 条（实测某首 658 行 → **58 行**，否则面板会一行一个字地闪）
+- `[00:10.00][00:30.00]副歌` → 2 条（行首多标签是副歌复用，必须保留）
+
+**位置同步**
+
+`position_changed` 来自 300ms 的轮询（`MusicPlayer._timer`），所以：
+
+- 只在**行号变化**时启动一次 55ms 补间（`_ANIM_FACTOR=0.34`），静止时零定时器
+- 跨行数 > 2 直接跳（seek 场景），否则会像老虎机滚几十行
+- 面板是**单个自绘 QWidget**，不订阅除 `position_changed` 外的信号，也不用 `QListWidget` / 每行 `QLabel`——v1.1.2 的教训：208 行 = 207 个定时器，事件循环 50% 饱和
+
+**滚轮浏览**
+
+- 滚轮一旦介入就进入手动浏览态（`_following=False`）：`set_position` 只更新高亮行、不再动 `_scroll`，否则播放每几秒就把用户拽回去
+- 按角度累积（`_WHEEL_UNIT=120`，一格 2 行）；触控板给小增量（15~30）时先攒够再滚，不能每帧 `int()` 截成 0 否则完全滚不动
+- 上限由 `_max_scroll()` 给：有时间轴的到末行；纯文本按「最后一行刚好露在底部」算，否则长歌词读不到结尾
+- 回位：**鼠标移出歌词区域**即 `resume_follow()`（`leaveEvent`），与目标距离 > 6 行直接跳、否则走补间；点击某行 = seek + 对齐该行。面板被切走/窗口最小化时 `hideEvent` 也会复位，避免再打开时停在一个旧位置
+- `hideEvent` / `leaveEvent` 都只在浏览态生效（`resume_follow()` 首行即 `if self._following: return`），正常跟随时零副作用
+- 切歌走 `set_document()` / `set_state()`，两者都会把 `_following` 复位为 `True`
+- 浏览态在右上角画一个胶囊角标（`_paint_browse_hint`，「浏览中 · 移开回位」），面板太窄时自动退化成「浏览中」；没有它用户会以为歌词卡住了
+
+**在线请求的时序约束（易踩）**
+
+- `play()` 里 `track_changed` **先于** `load_file()` 发出，所以在 `_on_track_changed` 里 `get_duration()` 拿到的是**上一首**的时长
+- LRCLIB `/api/get` 要求时长误差 ≤2 秒 → 请求必须等 `duration_changed` → `_maybe_fetch_lyrics_online()`
+- `_lyrics_token` 每切一次歌 +1；结果回来时校验 token + path，晚到的直接丢弃
+- 面板不可见时不发请求、不读盘，只置 `_lyrics_dirty`，打开面板时再加载
+- 每首歌的偏移 `offset_ms` 正数表示「歌词延后」，判定时用 `pos - offset`，UI 上对应「⏩ 延后 0.5s」
+
 ---
 
 ## 五、持久化 JSON 结构
@@ -145,7 +218,7 @@ Step 4: finished_ok 携带 meta_cache（其 key 即全部音频路径）→
 
 ```json
 {
-  "version": "1.1.3",
+  "version": "1.2.0",
   "play_mode": "LIST_LOOP",
   "volume": 0.7,
   "window_size": {"w": 800, "h": 500},
@@ -157,6 +230,9 @@ Step 4: finished_ok 携带 meta_cache（其 key 即全部音频路径）→
   "current_index": 5,
   "position": 124.3,
   "minimize_to_tray": true,
+  "lyrics_online_enabled": false,
+  "lyrics_panel_visible": true,
+  "lyrics_offsets": {"/path/to/music/A/song1.mp3": 500},
   "meta_cache": {
     "/path/to/music/A/song1.mp3": {
       "title": "Song One",
@@ -169,6 +245,8 @@ Step 4: finished_ok 携带 meta_cache（其 key 即全部音频路径）→
 ```
 
 > `duration` 由 `MusicPlayer.get_track_metadata()` 在缓存未命中时写入；`ScanWorker` 预读的条目为 `null`，表示「未解析」。界面时长一律取自播放后端，该字段目前只写不读。
+>
+> `lyrics_offsets` 只记录**非零**偏移（手动微调过时间轴的曲目），key 是曲目绝对路径。歌词正文**绝不**写进这里：该文件每次退出全量重写，塞歌词会让它从 479 KB 涨到几 MB。在线歌词单独缓存在 `lyrics_cache/<sha1>.json`，可随时删除。
 
 **重启恢复链路**：
 ```
@@ -288,7 +366,7 @@ QApplication 启动
 - **实测收益（离屏环境）**：切到 208 首长文件名播放组 250ms → **5.5ms**；常驻定时器 207 → **0**（按需 1 个）；事件循环探针 49/100 → **99/100**；同组双击重建 1 次 → **0 次**，滚动位置不变
 - **测试**：删除基于 itemWidget 的取色测试，新增 4 个回归用例（文本 item 无控件、超宽行默认文本清空、内容未变不重建、同组播放不滚动不重建），总数 178 → 181
 
-### v1.1.3（当前）
+### v1.1.3
 > 「添加文件夹」扫描性能 + 配置写入健壮性 + 扫描进度/取消 + 发布前一致性收敛
 - **P0 去掉 duration 解析**：`ScanWorker` 改用 `TinyTag.get(p, duration=False)`。默认的 `duration=True` 会让 TinyTag 逐 4 字节、逐帧扫描整个 MP3（纯 Python 循环，GIL 下多线程几乎无收益），实测占首次添加耗时的绝大部分；而 `meta_cache["duration"]` 在生产代码中只写不读（界面时长来自 `just_playback`），属纯浪费。全量 2379 文件按路径比对确认 title/artist/album 零差异。`null` 定义为「未解析」，将来若要做时长排序再惰性回填。
 - **P1 合并重复遍历**：旧流程 `ScanWorker` 的 `os.walk` 结果只用于读 metadata，路径被丢弃；`on_ok` 又调 `add_folder_recursive()` 二次 walk + 逐目录 `listdir`/`isfile`，并因旧缓存缺 `_mtime` 而逐文件 `getmtime`。现改为一次 `os.scandir` 递归同时拿到路径 / `is_file` / `mtime`，`finished_ok` 携带的 `meta_cache` 的 key 直接供新增的 `MusicPlayer.add_groups_from_scan()` 按 `dirname` 建组（信号签名不变）。`add_folder_recursive()` 保留为公开 API，两者共用 `_append_groups_from_folder_map()`。
@@ -300,6 +378,24 @@ QApplication 启动
 - **实测**（`D:\01MUSIC`，58 目录 / 2379 音频 / 11 GiB，同进程交替对照取中位）：重复添加已缓存曲库 274 ms → **99 ms**（2.78x）；目录遍历 222 ms → **30 ms**；首次添加稳态 6.2 s → **1.7 s**（3.75x）。分组结果（55 组 / 2379 首，组序与组内曲目顺序）与旧实现完全一致。
 - **冷盘说明**：`D:` 为 5400rpm HDD，首次打开 2379 个文件需约 **44 s**（每文件一次随机寻道 ~10 ms，TinyTag 每文件多次 IO），上述 1.7 s 是文件已进入系统缓存后的稳态；两者相差 33x。机器可用内存仅 0.65 GB，缓存易被回收，冷态会反复出现。这是物理 IO 下限，不是解析开销；根本解法是渐进式加载（扫描完成即建组显示、metadata 后台补全），另可按需惰性读标签、将曲库迁至 SSD。另注：P2 的「4 线程饱和」结论来自热缓存 / CPU 密集场景，冷盘 IO 密集下 8 线程吞吐反而高约 1.7x。
 - **测试**：`test_scan_worker.py` 更新 duration / mtime / 异常路径契约并新增 1 例，`test_player_groups.py` 新增 4 例覆盖新入口的等价性、幂等、去重与空输入，另补 1 例「目录被删除仍静默按空处理」防回退；P3 再新增 6 例覆盖进度上报、缓存计入进度、真实线程中断、进度条更新、取消触发中断与晚到结果忽略；发布前补 1 例锁定「文件对话框过滤器与 `SUPPORTED_EXTENSIONS` 一致」。总数 181 → 194。
+
+### v1.2.0（当前）
+> 歌词：本地优先（同名 .lrc / 内嵌标签）+ 可选的 LRCLIB 在线补全，联网默认关闭
+
+- **三个新模块，前三层不依赖 Qt**：`src/lyrics.py`（解析 / 编码探测 / 本地来源）、`src/lyrics_source.py`（LRCLIB + 缓存）、`src/lyrics_widget.py`（自绘面板）。解析器是纯函数，测试不需要 QApplication。
+- **零新增依赖**：网络走标准库 `urllib.request`（不引 `requests`），`Lyrica.spec` 的 `hiddenimports` 一行没动，维持"轻量"定位。
+- **联网开关默认关闭**：`lyrics_online_enabled` 缺省 `false`。关闭时本地未命中只显示「暂无歌词」，不产生任何网络请求；开关状态持久化，打开后对当前曲目立刻补一次。
+- **面板按需加载**：歌词面板收起时切歌只记录路径并置 `_lyrics_dirty`，不读盘不发请求；打开面板才加载当前曲目。面板用 `QStackedWidget` 而非 `QTabWidget`（`QTabBar` 的标签居中在 QSS 里做不干净，且 closable tab 会被 Qt 预留 24px）。
+- **逐字歌词只取行首标签**：tinytag 把 ID3 `SYLT` 转成 `[00:00.42]君[00:01.16]ら[00:01.26]し…` 这种逐字 LRC，行尾还有「本行结束时间」标签。旧写法把行内每个标签都当一行，导致某首歌 658 行全是同一句的碎片；改为只认行首连续标签后 **658 → 58 行**，同时保留 `[00:10][00:30]副歌` 这种行首多标签的副歌复用写法。
+- **全空歌词视为未命中**：部分纯音乐的内嵌歌词只有一条空行，`parse_lrc` 返回空文档，让上层继续尝试 `.lrc` / 在线，而不是显示一张空白面板。
+- **编码探测顺序**：BOM → `utf-8` → `gb18030` → `big5` → `replace`。顺序不能反：GBK 中文用 utf-8 严格解码必然失败，而 gb18030 几乎能"成功"解出任何字节（解出乱码），所以 utf-8 必须排在前面。
+- **同步策略**：`position_changed` 是 300ms 轮询，所以只在**行号变化**时启动一次 55ms 补间；跨行数 > 2 直接跳（seek 场景）。面板是单个自绘 `QWidget`，不用 `QListWidget`、不用每行 `QLabel`——避免重演 v1.1.2 的「208 行 = 207 个定时器，事件循环 50% 饱和」。
+- **滚轮浏览**：滚轮介入即切到 `_following=False`，位置信号只更新高亮、不抢滚动位置；触控板小增量按 120 角度累积，纯文本也能通读（上限按「末行露底」算）。回位只靠两个事件：`leaveEvent`（鼠标移出歌词区）与 `hideEvent`（面板被切走），点击某行则 seek 到该行并跟随；距离 > 6 行直接跳。浏览时右上角画一个胶囊角标（窄面板自动退化为「浏览中」），否则用户会以为歌词卡住。
+- **请求时序**：`play()` 里 `track_changed` 先于 `load_file()` 发出，`_on_track_changed` 里 `get_duration()` 还是上一首的值；LRCLIB `/api/get` 要求时长误差 ≤2 秒，所以请求由 `duration_changed` 触发。`_lyrics_token` 每次切歌 +1，结果回来时校验 token + path，晚到的直接丢弃。
+- **缓存独立落盘**：`lyrics_cache/<sha1>.json`，连 `not_found` 一起缓存（否则切来切去反复打接口）；`error` 不缓存，下次仍会重试。歌词正文**不进** `lyrica_settings.json`（该文件每次退出全量重写）。
+- **匹配策略**：`/api/get`（精确，需 duration）→ 404 退到 `/api/search`（不校验时长，返回 20 条，本地按 标题/艺术家/时长差 打分，低于阈值判 `not_found`）。请求带标识性 `User-Agent`，429 遵守 `Retry-After` 且只重试一次。
+- **实测（`D:\01MUSIC`，2310 首）**：`Laptop Donwload` 目录 17 首中 6 首有内嵌歌词（逐字转换后平均 60~140 行）；全库抽样 60 首命中 5%——曲库以 OST/BGM 为主，这是数据现实，本地来源的意义是"有就立刻能看、且离线可用"，在线补全才是覆盖率主力，而它默认关闭。单文件本地加载平均 24 ms（含一次目录 scandir 与冷盘 IO）。
+- **测试**：新增 `test_lyrics.py`（26）、`test_lyrics_source.py`（15）、`test_lyrics_view.py`（23）、`test_lyrics_ui.py`（23），共 87 例；网络层全部用假实现替换，测试过程零真实请求。总数 194 → **281**。
 
 ---
 
@@ -327,7 +423,7 @@ QApplication 启动
 |------|------|------|
 | 跨组拖拽曲目 | 不支持 | 模糊"文件夹=组"不变量，暂不做 |
 | 均衡器 / 音效 | 依赖 just_playback（miniaudio 无 DSP API） | 需换 sounddevice 回调引擎，v2.0 级别 |
-| LRC 歌词 | 未做 | 同目录同名 .lrc 文件自动匹配，实现不难 |
+| 歌词 | v1.2.0 已完成：同名 .lrc / 内嵌标签 / 可选 LRCLIB | 桌面歌词窗口、逐字卡拉OK（需把位置轮询降到 100ms 或做位置外推） |
 | Model/View 架构 | QListWidget + 自定义 delegate（已无 itemWidget） | 曲目超 5000 首时建议换成 QAbstractListModel |
 | m4a / aac / wma 播放 | 后端（miniaudio）无对应解码器，扫描阶段已排除 | 需引入 ffmpeg 转码层或换 QtMultimedia / PyAV，会牺牲"轻量"定位 |
 | 系统级全局热键 | 已有窗口内 `QShortcut` | 窗口失焦时仍需 QHotkey 或各平台 RegisterHotKey 封装 |
@@ -368,7 +464,7 @@ spec 关键配置：
 
 ```bash
 pip install -r requirements-dev.txt
-QT_QPA_PLATFORM=offscreen python -m pytest            # 194 个用例
+QT_QPA_PLATFORM=offscreen python -m pytest            # 281 个用例
 QT_QPA_PLATFORM=offscreen python -m pytest --cov=src --cov=main   # 覆盖率 ~99%
 ```
 
